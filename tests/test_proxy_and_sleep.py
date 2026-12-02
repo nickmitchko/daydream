@@ -84,18 +84,25 @@ def test_proxy_health_memory_feedback_and_sleep_dry_run(tmp_path: Path) -> None:
                 "request_id": "req-1",
                 "verified": True,
                 "score": 1.0,
-                "messages": [{"role": "user", "content": "Check git status"}],
-                "assistant_message": {"role": "assistant", "content": "Running git status now."},
+                "messages": [{"role": "user", "content": "Check git status before committing files"}],
+                "assistant_message": {"role": "assistant", "content": "Running git status before staging files now."},
                 "skill_ids": [store.all_skills()[0].skill_id],
             },
         )
         assert fb.status_code == 200
         assert fb.json()["skills_updated"] == 1
+        assert fb.json()["skill_coverage"][store.all_skills()[0].skill_id] == "followed"
+
+        st = client.get("/daydream/stats")
+        assert st.status_code == 200
+        assert st.json()["version"] == "0.3.0"
+        assert "operator_stats" in st.json()
 
     # Unified sleep consolidator compiles the verified LoRA dataset from feedback in dry-run mode
     sleep_cfg = SleepConfig(upstream_url="http://127.0.0.1:9999/v1", device="cpu", dry_run=True)
     report = SleepConsolidator(paths, sleep_cfg).run_cycle()
     assert report["lora_dataset"]["n_pairs"] == 1
+    assert "plasticity" in report
     assert paths.lora_dataset is not None and paths.lora_dataset.exists()
     rows = [json.loads(ln) for ln in paths.lora_dataset.read_text().splitlines() if ln.strip()]
     assert rows[0]["source"] == "skill_context_distill"

@@ -27,7 +27,7 @@ Instead of training fragile weight updates on unverified self-outputs, Daydream 
 | Timescale | Loop | Mechanism | Guardrail |
 |---|---|---|---|
 | **Fast (per-turn / hours)** | `daydream.steering` | Compact GPU neural policy (~2.79M params, blake2b hash embeddings + multi-scale GLU Conv1D + 24 structural features) predicts per-turn reasoning effort (`nothink` / `low` / `medium` / `xhigh`), tool-call intent, and risk score. | Strict held-out Pareto promotion gate + risk-threshold calibration; zero base-model weight edits. |
-| **Medium (daily / sleep)** | `daydream.memory` | Falsification-gated skill distillation (contrastive dreams + live error-recovery deviation mining) into a JSONL store with `anti_trigger` boundaries, UCB1 bandit + Hebbian co-activation retrieval, and trace-conditioned revision with automatic rollback. | Replay falsification gate, injection/overfitting filters, automatic rollback on post-revision failures, and deactivation on repeated losses. Portable across base-model upgrades. |
+| **Medium (daily / sleep)** | `daydream.memory` | Falsification-gated skill distillation (contrastive dreams + deviation mining), **SkillPlumber** instruction-level coverage attribution (`followed` / `ignored` / `uncovered`), **SIM/HMED** hindsight meta-memory, **SkillAdam** volatility edit budgets, **EvoDisco** 4-op consolidation (`abstract` / `refine` / `bridge` / `reframe`), and BM25 + UCB1 + Hebbian retrieval. | Replay falsification gate, injection/overfitting filters, volatility freeze, automatic rollback logged to meta-memory, and deactivation on repeated losses. Portable across base-model upgrades. |
 | **Slow (nightly / milestone)** | `daydream.lora` | Curates strictly verified winning pairs (`score >= 0.90`, TTR collapse-filtered) with **SkillDuet** context distillation (strips injected skills from prompts so LoRA internalizes them with zero token overhead) and **ReSAIL** anchor replay buffer; includes trainability preflight (`daydream lora probe`), assistant-masked PEFT/QLoRA training, and vLLM hot-swapping. | Trainability preflight, minimum dataset size, minimum target accuracy gain, held-out regression ceiling, and immutable anchor replay floor. |
 
 ## Quick Start
@@ -56,7 +56,7 @@ daydream sleep \
 ## HTTP Endpoints & Headers
 
 - **Proxied APIs**: `/v1/chat/completions`, `/chat/completions`, `/v1/messages`, `/messages` (streaming & non-streaming), plus transparent passthrough for all other paths.
-- **Health & telemetry**: `GET /health` and `GET /daydream/health`.
+- **Health, plasticity & telemetry**: `GET /health`, `GET /daydream/health`, and `GET /daydream/stats` (exposes GPU decide latency, operator bandit stats, and `Agent Plasticity` metrics).
 - **Verified memory inspection**: `GET /daydream/memory`.
 - **External verifier feedback**: `POST /daydream/feedback` — feed test-runner / linter / user verification outcomes so Loop 2 updates skill confidence and Loop 3 collects verified SFT pairs.
 - **Per-request overrides**:

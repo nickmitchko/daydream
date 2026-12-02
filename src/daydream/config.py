@@ -26,6 +26,8 @@ class DaydreamPaths:
     dreams_jsonl: Path | None = None
     feedback_jsonl: Path | None = None
     memory_store: Path | None = None
+    meta_memory: Path | None = None
+    plasticity_log: Path | None = None
     lora_dataset: Path | None = None
     lora_anchor: Path | None = None
     lora_dir: Path | None = None
@@ -56,6 +58,16 @@ class DaydreamPaths:
             self.memory_store
             or os.environ.get("DAYDREAM_MEMORY_STORE")
             or (self.state_dir / "memory" / "skills.jsonl")
+        )
+        self.meta_memory = Path(
+            self.meta_memory
+            or os.environ.get("DAYDREAM_META_MEMORY")
+            or (self.state_dir / "memory" / "meta_memory.jsonl")
+        )
+        self.plasticity_log = Path(
+            self.plasticity_log
+            or os.environ.get("DAYDREAM_PLASTICITY_LOG")
+            or (self.state_dir / "sleep_plasticity.jsonl")
         )
         self.lora_dataset = Path(
             self.lora_dataset

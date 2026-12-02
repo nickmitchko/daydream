@@ -25,6 +25,7 @@ from ..config import DaydreamPaths, resolve_device
 from ..lora.adapter import run_nightly_lora_cycle
 from ..lora.dataset import build_verified_sft_dataset
 from ..memory.distiller import distill_skills_from_dreams
+from ..memory.meta import MetaExperience, MetaMemoryStore, compute_plasticity_metrics
 from ..memory.store import SkillStore
 from ..steering.features import ACTION_NAMES
 from ..steering.model import SteeringConfig, load_policy, save_policy
@@ -296,6 +297,27 @@ class SleepConsolidator:
 
         steering_report = self._consolidate_steering(len(new_dreams))
 
+        meta_memory: MetaMemoryStore | None = (
+            MetaMemoryStore(self.paths.meta_memory) if self.paths.meta_memory is not None else None
+        )
+        if meta_memory is not None and steering_report.get("status") in ("promoted", "rejected"):
+            cand_acc = float((steering_report.get("candidate_eval") or {}).get("accuracy", 0.0))
+            inc_acc = float((steering_report.get("incumbent_eval") or {}).get("accuracy", cand_acc))
+            meta_memory.append(
+                MetaExperience(
+                    target_kind="steering",
+                    target_id=f"gen-{steering_report.get('generation')}",
+                    operator="retrain",
+                    problem_cluster="steering_policy_consolidation",
+                    rationale="; ".join(steering_report.get("reasons") or ["passed promotion gate"]),
+                    before_summary=f"incumbent_acc={inc_acc:.4f}",
+                    after_summary=f"candidate_acc={cand_acc:.4f}",
+                    predicted_delta=0.01,
+                    observed_delta=round(cand_acc - inc_acc, 4),
+                    verdict="accepted" if steering_report["status"] == "promoted" else "rejected",
+                )
+            )
+
         all_dreams = self._load_jsonl(self.paths.dreams_jsonl)
         if self.cfg.base_oracle_jsonl and Path(self.cfg.base_oracle_jsonl).exists():
             all_dreams = self._load_jsonl(self.cfg.base_oracle_jsonl) + all_dreams
@@ -310,6 +332,7 @@ class SleepConsolidator:
                     "existing_skills": len(store),
                     "available_dreams": len(all_dreams),
                     "internalization_candidates": len(store.internalization_candidates()),
+                    "meta_memory_records": len(meta_memory) if meta_memory is not None else 0,
                 }
             else:
                 traj_rows = self._load_jsonl(self.paths.traj_log)
@@ -321,8 +344,12 @@ class SleepConsolidator:
                     max_rules=self.cfg.max_memory_rules,
                     traj_rows=traj_rows,
                     feedback_rows=fb_rows,
+                    meta_memory=meta_memory,
                 )
                 memory_report["internalization_candidates"] = len(store.internalization_candidates())
+                memory_report["meta_memory_records"] = len(meta_memory) if meta_memory is not None else 0
+                if meta_memory is not None:
+                    memory_report["operator_stats"] = meta_memory.operator_stats()
 
         lora_report: dict[str, Any] = {"status": "disabled"}
         if self.cfg.compile_lora_dataset and self.paths.lora_dataset is not None:
@@ -351,6 +378,54 @@ class SleepConsolidator:
                 dry_run=self.cfg.dry_run,
             )
 
+        # Agent Plasticity telemetry (`arXiv:2610.08902`)
+        dream_tokens = 0
+        for d in new_dreams:
+            for arm_info in (d.get("arms") or {}).values():
+                if isinstance(arm_info, dict):
+                    dream_tokens += int(arm_info.get("completion_tokens", 0) or 0)
+        active_skills_list = store.all_skills(active_only=True) if store is not None else []
+        mean_skill_conf = (
+            sum(s.effective_confidence() for s in active_skills_list) / len(active_skills_list)
+            if active_skills_list
+            else 0.0
+        )
+        heldout_score = None
+        if isinstance(steering_report.get("candidate_eval"), dict) and "accuracy" in steering_report["candidate_eval"]:
+            heldout_score = float(steering_report["candidate_eval"]["accuracy"])
+        elif isinstance(steering_report.get("incumbent_eval"), dict) and "accuracy" in steering_report["incumbent_eval"]:
+            heldout_score = float(steering_report["incumbent_eval"]["accuracy"])
+
+        evodisco_rep = memory_report.get("evodisco") if isinstance(memory_report.get("evodisco"), dict) else {}
+        accepted_edits = (
+            int(memory_report.get("inserted", 0) or 0)
+            + int(memory_report.get("revised", 0) or 0)
+            + int(evodisco_rep.get("abstracted", 0) or 0)
+            + int(evodisco_rep.get("bridged", 0) or 0)
+            + (1 if steering_report.get("status") == "promoted" else 0)
+        )
+        rejected_edits = (
+            int(memory_report.get("falsified", 0) or 0)
+            + int(memory_report.get("frozen_skipped", 0) or 0)
+            + int(evodisco_rep.get("rejected", 0) or 0)
+            + (1 if steering_report.get("status") == "rejected" else 0)
+        )
+
+        plasticity_history = self._load_jsonl(self.paths.plasticity_log)
+        plasticity = compute_plasticity_metrics(
+            plasticity_history,
+            dream_tokens=dream_tokens,
+            heldout_score=heldout_score,
+            active_skills=len(active_skills_list),
+            mean_skill_confidence=mean_skill_conf,
+            accepted_edits=accepted_edits,
+            rejected_edits=rejected_edits,
+        )
+        if not self.cfg.dry_run and self.paths.plasticity_log is not None:
+            self.paths.plasticity_log.parent.mkdir(parents=True, exist_ok=True)
+            with self.paths.plasticity_log.open("a") as f:
+                f.write(json.dumps(plasticity) + "\n")
+
         report = {
             "ts": time.time(),
             "elapsed_s": round(time.perf_counter() - t0, 3),
@@ -359,11 +434,13 @@ class SleepConsolidator:
             "dreaming": {
                 "candidates_found": len(candidates),
                 "new_dreams_recorded": len(new_dreams),
+                "dream_tokens": dream_tokens,
             },
             "steering": steering_report,
             "memory": memory_report,
             "lora_dataset": lora_report,
             "lora_training": lora_train_report,
+            "plasticity": plasticity,
         }
 
         report_path = self.paths.state_dir / "sleep_last_report.json"

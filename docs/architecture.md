@@ -22,8 +22,15 @@
 
 - **Distillation + Deviation Mining**: During `daydream sleep`, contrastive dreams (score gap `>= min_score_gap`) and live tool-error → recovery turns (`extract_deviation_episodes`) are distilled into structured JSON rules with explicit `anti_trigger` boundary clauses (`title`, `trigger`, `anti_trigger`, `rule`, `tags`).
 - **Falsification-Gated Admission**: Candidate rules must pass length bounds, injection/path-overfitting filters, and `falsification_check()` (rejects generic/over-broad triggers that falsely fire on easy `nothink` replay dreams) before upserting with Jaccard deduplication (`>= 0.72`).
+- **Instruction-Level Coverage Attribution (`SkillPlumber`, `arXiv:2611.25429`)**: `/daydream/feedback` and sleep revision classify each injected skill against the turn trace as `followed`, `ignored`, or `uncovered`. Ignored rules are reframed for clarity instead of penalized as wrong advice; `followed` failures are refined or bounded with an `anti_trigger`.
+- **Self-Improvement Memory (`SIM` / `HMED`) & Volatility Edit Budget (`SkillAdam`)**: Every accepted, rejected, or rolled-back mutation is recorded in `memory/meta_memory.jsonl` and injected as hindsight into future distillation/revision prompts so sleep never repeats failed edits. Per-skill outcome variance (`volatility()`) throttles noisy skills (`full` → `conservative` → `frozen`).
+- **EvoDisco 4-Operator Consolidation (`arXiv:2611.22102`)**: A UCB1 operator bandit selects among `abstract` (merge overlapping skills), `bridge` (chain co-activated skills), `refine` (tighten failing skills), and `reframe` (clarify ignored skills).
 - **Retrieval (BM25 + UCB1 + Hebbian Co-activation)**: Length-normalized BM25 combined with Bayesian confidence + bounded UCB1 exploration bonus (`ucb_bonus`), suppressed when `anti_trigger` terms match, de-prioritized once internalized in LoRA weights, and boosted by Hebbian co-activation counts from joint verified wins.
-- **Trace-Conditioned Revision & Automatic Rollback**: Struggling skills are revised during sleep with prior-version snapshots stored in `history`. If a newly revised skill fails twice before winning, `record_outcome()` automatically rolls it back; un-revised failing skills deactivate once `losses >= 3` and confidence `< 0.45`.
+- **Automatic Rollback**: Revising a skill snapshots prior versions in `history`. If a newly revised skill fails twice before winning, `record_outcome()` automatically rolls it back and logs the rollback to `meta_memory.jsonl`.
+
+## Agent Plasticity Telemetry (`arXiv:2610.08902`)
+
+- Each sleep cycle appends held-out score delta, skill confidence delta, dream tokens spent, edit acceptance rate, and `plasticity_per_1k_tokens` (+ 5-cycle rolling trend) to `sleep_plasticity.jsonl`, exposed live on `GET /daydream/stats` and `GET /health`.
 
 ## Loop 3: Verifier-Gated LoRA (`daydream.lora`)
 

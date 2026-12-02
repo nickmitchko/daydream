@@ -22,6 +22,8 @@ from fastapi import FastAPI, HTTPException, Request, Response
 from fastapi.responses import JSONResponse, StreamingResponse
 
 from ..config import DaydreamPaths, RuntimeConfig, resolve_device
+from ..memory.distiller import attribute_skill_coverage
+from ..memory.meta import MetaExperience, MetaMemoryStore
 from ..memory.store import SkillStore, format_skills_for_prompt, inject_memory_into_messages
 from ..steering.features import ACTION_NAMES, EFFORT_TO_TEMPLATE_KWARGS, render_tail_text
 from ..steering.model import SteeringPolicy, load_policy
@@ -91,6 +93,8 @@ class _ProxyState:
         self.ckpt_mtime: float = 0.0
         assert cfg.paths.memory_store is not None
         self.memory = SkillStore(cfg.paths.memory_store)
+        assert cfg.paths.meta_memory is not None
+        self.meta_memory = MetaMemoryStore(cfg.paths.meta_memory)
         self.stats: dict[str, Any] = {
             "requests_total": 0,
             "by_action": {a: 0 for a in ACTION_NAMES},
@@ -170,7 +174,10 @@ def create_app(
             dreams_jsonl=cfg.paths.dreams_jsonl,
             feedback_jsonl=cfg.paths.feedback_jsonl,
             memory_store=Path(memory_store) if memory_store else cfg.paths.memory_store,
+            meta_memory=cfg.paths.meta_memory,
+            plasticity_log=cfg.paths.plasticity_log,
             lora_dataset=cfg.paths.lora_dataset,
+            lora_anchor=cfg.paths.lora_anchor,
             lora_dir=cfg.paths.lora_dir,
         )
 
@@ -191,15 +198,31 @@ def create_app(
             if http_client is not None:
                 await http_client.aclose()
 
-    app = FastAPI(title="Daydream RSI Proxy", version="0.2.0", lifespan=lifespan)
+    app = FastAPI(title="Daydream RSI Proxy", version="0.3.0", lifespan=lifespan)
+
+    def _read_latest_plasticity() -> dict[str, Any] | None:
+        plog = cfg.paths.plasticity_log
+        if plog is None or not plog.exists():
+            return None
+        last: dict[str, Any] | None = None
+        for line in plog.read_text().splitlines():
+            if line.strip():
+                try:
+                    last = json.loads(line)
+                except Exception:
+                    continue
+        return last
 
     @app.get("/health")
     @app.get("/daydream/health")
+    @app.get("/daydream/stats")
     async def health() -> dict[str, Any]:
         state.hot_reload()
+        state.meta_memory.reload()
         n_req = max(1, state.stats["requests_total"])
         return {
             "status": "ok",
+            "version": "0.3.0",
             "mode": cfg.mode,
             "device": state.device,
             "upstream_url": cfg.upstream_url,
@@ -208,6 +231,9 @@ def create_app(
             "policy_version": state.model.cfg.version if state.model else None,
             "memory_enabled": cfg.memory_enabled,
             "memory_active_skills": len(state.memory),
+            "meta_memory_records": len(state.meta_memory),
+            "operator_stats": state.meta_memory.operator_stats(),
+            "plasticity": _read_latest_plasticity(),
             "active_lora_name": cfg.active_lora_name,
             "stats": {
                 **state.stats,
@@ -219,10 +245,13 @@ def create_app(
     @app.get("/daydream/memory")
     async def list_memory() -> dict[str, Any]:
         state.hot_reload()
+        state.meta_memory.reload()
         skills = state.memory.all_skills(active_only=True)
         return {
             "count": len(skills),
             "internalization_candidates": len(state.memory.internalization_candidates()),
+            "meta_memory_records": len(state.meta_memory),
+            "operator_stats": state.meta_memory.operator_stats(),
             "skills": [
                 {
                     "skill_id": s.skill_id,
@@ -233,8 +262,11 @@ def create_app(
                     "tags": s.tags,
                     "revision": s.revision,
                     "confidence": round(s.effective_confidence(), 4),
+                    "volatility": s.volatility(),
+                    "edit_budget": s.edit_budget(),
                     "verified_wins": s.verified_wins,
                     "verified_losses": s.verified_losses,
+                    "ignored_count": s.ignored_count,
                     "internalized_in_lora": s.internalized_in_lora,
                 }
                 for s in skills
@@ -252,6 +284,19 @@ def create_app(
         verified = bool(payload.get("verified", False))
         score = float(payload.get("score", 1.0 if verified else 0.0))
         skill_ids = [str(s) for s in (payload.get("skill_ids") or [])]
+        msgs = payload.get("messages") or []
+        asst_msg = payload.get("assistant_message")
+
+        # SkillPlumber instruction-level coverage attribution when trajectory context is supplied
+        coverage_by_skill: dict[str, str] = {}
+        explicit_cov = payload.get("skill_coverage") or {}
+        for sid in skill_ids:
+            if sid in explicit_cov:
+                coverage_by_skill[sid] = str(explicit_cov[sid])
+            elif msgs and asst_msg is not None:
+                entry = state.memory.get(sid)
+                if entry is not None:
+                    coverage_by_skill[sid] = attribute_skill_coverage(entry, msgs, asst_msg)
 
         record = {
             "ts": time.time(),
@@ -260,9 +305,10 @@ def create_app(
             "score": score,
             "domain": str(payload.get("domain") or "live"),
             "effort": str(payload.get("effort") or "unknown"),
-            "messages": payload.get("messages") or [],
-            "assistant_message": payload.get("assistant_message"),
+            "messages": msgs,
+            "assistant_message": asst_msg,
             "skill_ids": skill_ids,
+            "skill_coverage": coverage_by_skill,
             "metadata": payload.get("metadata") or {},
         }
         state.log_feedback(record)
@@ -271,13 +317,35 @@ def create_app(
             state.stats["feedback_verified"] += 1
 
         skills_updated = 0
+        rollbacks: list[dict[str, Any]] = []
         if skill_ids:
-            skills_updated = state.memory.record_outcome(skill_ids, success=verified and score >= 0.75)
+            skills_updated = state.memory.record_outcome(
+                skill_ids,
+                success=verified and score >= 0.75,
+                coverage_by_skill=coverage_by_skill or None,
+                on_rollback=rollbacks,
+            )
+            for rb in rollbacks:
+                state.meta_memory.append(
+                    MetaExperience(
+                        target_kind="skill",
+                        target_id=rb["skill_id"],
+                        operator="refine",
+                        problem_cluster=rb["title"],
+                        rationale=f"Auto-rolled back rev {rb['rolled_back_revision']} after immediate post-revision failures.",
+                        before_summary=rb["bad_rule"],
+                        after_summary=rb["restored_rule"],
+                        observed_delta=-0.15,
+                        verdict="rolled_back",
+                    )
+                )
 
         return {
             "status": "recorded",
             "request_id": record["request_id"],
             "skills_updated": skills_updated,
+            "skill_coverage": coverage_by_skill,
+            "rollbacks": len(rollbacks),
         }
 
     def _apply_daydream(

@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "daydream-rsi"
-version = "0.2.0"
+version = "0.3.0"
 description = "Three-timescale Recursive Self-Improvement (RSI) orchestrator for local OpenAI-compatible LLMs: fast adaptive effort steering, sleep-time verified memory consolidation, and verifier-gated LoRA adaptation."
 readme = "README.md"
 license = { file = "LICENSE" }

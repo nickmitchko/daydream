@@ -1,5 +1,5 @@
 """Append/compact JSONL skill store with falsification-aware BM25, UCB bandit,
-revision snapshots/rollback, and Hebbian co-activation (Daydream v0.2).
+revision snapshots/rollback, SkillPlumber coverage, SkillAdam volatility, and Hebbian co-activation (Daydream v0.3).
 
 Research grounding (Awesome-RSI 2026):
   - Boundary / limit-aware skills (`TRACE`, `Falsification-Gated Self-Evolution`):
@@ -7,6 +7,11 @@ Research grounding (Awesome-RSI 2026):
   - Revision snapshots & automatic rollback (`SkillRevise`, `GraphSkillAA`, `EvoGuard`):
     revising a skill preserves a `history` snapshot; post-revision win-rate drops
     automatically roll the skill back to its previous verified revision.
+  - Instruction-level coverage attribution (`SkillPlumber`, `arXiv:2611.25429`):
+    labels each injected skill against the trajectory as `followed | ignored | uncovered`
+    so bad advice is distinguished from ignored rules.
+  - Volatility-driven edit budget (`SkillAdam`, `arXiv:2609.08944`):
+    tracks recent binary outcome history and outcome variance to throttle edits on noisy skills.
   - Bandit selection & co-activation (`COBRA-Skills`, `CHIME`, `HeLa-Mem`):
     UCB1 exploration bonus over BM25 candidates + co-activation reinforcement when
     co-injected skills jointly succeed.
@@ -97,6 +102,10 @@ class SkillEntry:
     revision: int = 1
     rev_wins: int = 0
     rev_losses: int = 0
+    followed_wins: int = 0
+    followed_losses: int = 0
+    ignored_count: int = 0
+    recent_outcomes: list[int] = field(default_factory=list)
     history: list[dict[str, Any]] = field(default_factory=list)
     co_activations: dict[str, int] = field(default_factory=dict)
     falsification_passed: bool = True
@@ -120,6 +129,25 @@ class SkillEntry:
             return 0.0
         n = max(1, self.pulls + self.verified_wins + self.verified_losses)
         return min(0.35, exploration * math.sqrt(math.log(max(2, total_pulls + 2)) / n))
+
+    def volatility(self) -> float:
+        """SkillAdam second-moment analogue: variance + flip rate over recent outcomes in [0, 1]."""
+        hist = self.recent_outcomes[-10:]
+        if len(hist) < 3:
+            return 0.0
+        mean = sum(hist) / len(hist)
+        var = sum((x - mean) ** 2 for x in hist) / len(hist)  # max 0.25 for binary
+        flips = sum(1 for i in range(1, len(hist)) if hist[i] != hist[i - 1]) / (len(hist) - 1)
+        return round(min(1.0, 2.0 * var + 0.5 * flips), 4)
+
+    def edit_budget(self) -> str:
+        """Volatility-driven edit budget (`SkillAdam`): 'full' | 'conservative' | 'frozen'."""
+        v = self.volatility()
+        if v >= 0.72:
+            return "frozen"
+        if v >= 0.45:
+            return "conservative"
+        return "full"
 
     def ready_for_internalization(self, min_wins: int = 8, min_conf: float = 0.85) -> bool:
         """True when a skill is battle-tested enough to distill into Loop-3 LoRA weights."""
@@ -335,28 +363,67 @@ class SkillStore:
         self._rebuild_index()
         return True
 
-    def record_outcome(self, skill_ids: list[str], success: bool) -> int:
-        """Update bandit stats, Hebbian co-activations, auto-rollback, and auto-pruning."""
+    def record_outcome(
+        self,
+        skill_ids: list[str],
+        success: bool,
+        *,
+        coverage_by_skill: dict[str, str] | None = None,
+        on_rollback: list[dict[str, Any]] | None = None,
+    ) -> int:
+        """Update bandit stats, coverage attribution, SkillAdam volatility, Hebbian co-activations,
+        auto-rollback, and auto-pruning.
+
+        `coverage_by_skill` optionally maps `skill_id -> "followed" | "ignored" | "uncovered"`
+        (`SkillPlumber`, `arXiv:2611.25429`). When a skill was `ignored` on a failed turn,
+        we record `ignored_count` without unfairly penalizing its `verified_losses` or rolling back.
+        """
         updated = 0
         now = time.time()
         valid_ids = [sid for sid in skill_ids if sid in self._skills]
+        cov_map = coverage_by_skill or {}
 
         for sid in valid_ids:
             entry = self._skills[sid]
+            cov = cov_map.get(sid, "followed")
             entry.pulls += 1
+            if cov == "ignored":
+                entry.ignored_count += 1
+                entry.updated_at = now
+                updated += 1
+                continue
+            if cov == "uncovered":
+                entry.updated_at = now
+                updated += 1
+                continue
+
+            entry.recent_outcomes = (entry.recent_outcomes + [1 if success else 0])[-12:]
             if success:
                 entry.verified_wins += 1
                 entry.rev_wins += 1
+                entry.followed_wins += 1
                 # Hebbian co-activation reinforcement (HeLa-Mem)
                 for other in valid_ids:
-                    if other != sid:
+                    if other != sid and cov_map.get(other, "followed") == "followed":
                         entry.co_activations[other] = entry.co_activations.get(other, 0) + 1
             else:
                 entry.verified_losses += 1
                 entry.rev_losses += 1
+                entry.followed_losses += 1
                 # EvoGuard / GraphSkillAA rollback: if a newly revised skill fails twice before winning, revert it
                 if entry.history and entry.rev_losses >= 2 and entry.rev_wins == 0:
-                    self.rollback_skill(sid)
+                    bad_rule = entry.rule
+                    bad_rev = entry.revision
+                    if self.rollback_skill(sid) and on_rollback is not None:
+                        on_rollback.append(
+                            {
+                                "skill_id": sid,
+                                "title": entry.title,
+                                "rolled_back_revision": bad_rev,
+                                "bad_rule": bad_rule,
+                                "restored_rule": entry.rule,
+                            }
+                        )
                 elif entry.verified_losses >= 3 and entry.effective_confidence() < 0.45:
                     entry.active = False
             entry.updated_at = now
@@ -365,6 +432,55 @@ class SkillStore:
         if updated:
             self.save()
         return updated
+
+    def deactivate_skill(self, skill_id: str) -> bool:
+        entry = self._skills.get(skill_id)
+        if entry is None:
+            return False
+        entry.active = False
+        entry.updated_at = time.time()
+        self._rebuild_index()
+        return True
+
+    def find_overlapping_pairs(self, min_jaccard: float = 0.35, max_jaccard: float = 0.72) -> list[tuple[SkillEntry, SkillEntry, float]]:
+        """Find pairs of active skills that overlap enough to be candidates for EvoDisco `abstract`."""
+        active = self.all_skills(active_only=True)
+        toks = {s.skill_id: set(tokenize_for_bm25(s.searchable_text())) for s in active}
+        pairs: list[tuple[SkillEntry, SkillEntry, float]] = []
+        for i in range(len(active)):
+            a = active[i]
+            ta = toks[a.skill_id]
+            if not ta:
+                continue
+            for j in range(i + 1, len(active)):
+                b = active[j]
+                tb = toks[b.skill_id]
+                if not tb:
+                    continue
+                jacc = len(ta & tb) / len(ta | tb)
+                if min_jaccard <= jacc < max_jaccard:
+                    pairs.append((a, b, round(jacc, 4)))
+        pairs.sort(key=lambda x: -x[2])
+        return pairs
+
+    def find_bridge_pairs(self, min_coactivations: int = 2) -> list[tuple[SkillEntry, SkillEntry, int]]:
+        """Find strongly co-activated active skill pairs eligible for EvoDisco `bridge`."""
+        seen: set[tuple[str, str]] = set()
+        pairs: list[tuple[SkillEntry, SkillEntry, int]] = []
+        for a in self.all_skills(active_only=True):
+            for other_id, count in a.co_activations.items():
+                if count < min_coactivations:
+                    continue
+                b = self._skills.get(other_id)
+                if b is None or not b.active or b.skill_id == a.skill_id:
+                    continue
+                key = tuple(sorted((a.skill_id, b.skill_id)))
+                if key in seen:
+                    continue
+                seen.add(key)
+                pairs.append((a, b, count))
+        pairs.sort(key=lambda x: -x[2])
+        return pairs
 
     def _rebuild_index(self) -> None:
         self._doc_tokens = {}
