@@ -1,0 +1,12 @@
+stages:
+  - test
+
+lint-and-test:
+  stage: test
+  image: python:3.12-slim
+  script:
+    - pip install --upgrade pip
+    - pip install --index-url https://download.pytorch.org/whl/cpu torch
+    - pip install -e ".[dev]"
+    - ruff check src tests
+    - pytest -v

@@ -1,0 +1,133 @@
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: daydream-state
+spec:
+  accessModes:
+    - ReadWriteOnce
+  resources:
+    requests:
+      storage: 10Gi
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: daydream
+  labels:
+    app: daydream
+spec:
+  selector:
+    app: daydream
+  ports:
+    - name: http
+      port: 8105
+      targetPort: 8105
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: daydream
+  labels:
+    app: daydream
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app: daydream
+  template:
+    metadata:
+      labels:
+        app: daydream
+    spec:
+      # Uncomment runtimeClassName: nvidia + NVIDIA_VISIBLE_DEVICES to share a GPU
+      # without reserving an exclusive nvidia.com/gpu slot.
+      # runtimeClassName: nvidia
+      containers:
+        - name: proxy
+          image: daydream-rsi:latest
+          imagePullPolicy: IfNotPresent
+          args:
+            - serve
+            - --host
+            - 0.0.0.0
+            - --port
+            - "8105"
+            - --state-dir
+            - /state
+          env:
+            - name: DAYDREAM_UPSTREAM_URL
+              value: "http://vllm:8000"
+            - name: DAYDREAM_MODE
+              value: "active"
+            - name: DAYDREAM_DEVICE
+              value: "auto"
+            - name: DAYDREAM_MEMORY_ENABLED
+              value: "true"
+            # - name: NVIDIA_VISIBLE_DEVICES
+            #   value: "0"
+            # - name: NVIDIA_DRIVER_CAPABILITIES
+            #   value: "compute,utility"
+          ports:
+            - containerPort: 8105
+              name: http
+          volumeMounts:
+            - name: state
+              mountPath: /state
+          readinessProbe:
+            httpGet:
+              path: /health
+              port: 8105
+            initialDelaySeconds: 5
+            periodSeconds: 10
+          livenessProbe:
+            httpGet:
+              path: /health
+              port: 8105
+            initialDelaySeconds: 15
+            periodSeconds: 20
+      volumes:
+        - name: state
+          persistentVolumeClaim:
+            claimName: daydream-state
+---
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: daydream-sleep
+  labels:
+    app: daydream-sleep
+spec:
+  schedule: "17 */6 * * *"
+  concurrencyPolicy: Forbid
+  successfulJobsHistoryLimit: 3
+  failedJobsHistoryLimit: 3
+  jobTemplate:
+    spec:
+      backoffLimit: 1
+      template:
+        spec:
+          restartPolicy: Never
+          # runtimeClassName: nvidia
+          containers:
+            - name: sleep-consolidate
+              image: daydream-rsi:latest
+              imagePullPolicy: IfNotPresent
+              args:
+                - sleep
+                - --upstream
+                - http://vllm:8000/v1
+                - --model
+                - default
+                - --state-dir
+                - /state
+                - --device
+                - auto
+              volumeMounts:
+                - name: state
+                  mountPath: /state
+          volumes:
+            - name: state
+              persistentVolumeClaim:
+                claimName: daydream-state
