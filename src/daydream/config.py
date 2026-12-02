@@ -27,6 +27,7 @@ class DaydreamPaths:
     feedback_jsonl: Path | None = None
     memory_store: Path | None = None
     lora_dataset: Path | None = None
+    lora_anchor: Path | None = None
     lora_dir: Path | None = None
 
     def __post_init__(self) -> None:
@@ -60,6 +61,11 @@ class DaydreamPaths:
             self.lora_dataset
             or os.environ.get("DAYDREAM_LORA_DATASET")
             or (self.state_dir / "lora" / "verified_sft.jsonl")
+        )
+        self.lora_anchor = Path(
+            self.lora_anchor
+            or os.environ.get("DAYDREAM_LORA_ANCHOR")
+            or (self.state_dir / "lora" / "anchor_replay.jsonl")
         )
         self.lora_dir = Path(
             self.lora_dir

@@ -10,7 +10,13 @@ from typing import Any
 import uvicorn
 
 from .config import DaydreamPaths, RuntimeConfig, resolve_device
-from .lora.adapter import VLLMLoRAManager, train_lora_adapter
+from .lora.adapter import (
+    LoRAGateConfig,
+    VLLMLoRAManager,
+    probe_model_lora_trainability,
+    run_nightly_lora_cycle,
+    train_lora_adapter,
+)
 from .lora.dataset import build_verified_sft_dataset
 from .memory.store import SkillStore
 from .proxy.app import create_app
@@ -58,6 +64,8 @@ def _cmd_sleep(args: argparse.Namespace) -> int:
         epochs=args.epochs,
         distill_memory=not args.no_memory_distill,
         compile_lora_dataset=not args.no_lora_dataset,
+        lora_base_model=args.lora_base_model or None,
+        lora_auto_train=bool(args.lora_auto_train),
         dry_run=args.dry_run,
     )
     report = SleepConsolidator(paths, cfg).run_cycle()
@@ -101,12 +109,18 @@ def _cmd_memory(args: argparse.Namespace) -> int:
 
 def _cmd_lora(args: argparse.Namespace) -> int:
     paths = DaydreamPaths(state_dir=Path(args.state_dir))
+    if args.lora_cmd == "probe":
+        print(json.dumps(probe_model_lora_trainability(args.base_model), indent=2))
+        return 0
     if args.lora_cmd == "build-dataset":
         res = build_verified_sft_dataset(
             dream_jsonl=args.dreams_jsonl or paths.dreams_jsonl,
             out_jsonl=args.out or paths.lora_dataset,
             feedback_jsonl=args.feedback_jsonl or paths.feedback_jsonl,
+            anchor_jsonl=args.anchor_jsonl or paths.lora_anchor,
             min_score=args.min_score,
+            anchor_ratio=args.anchor_ratio,
+            context_distill_skills=not args.no_context_distill,
         )
         print(json.dumps(res, indent=2))
         return 0
@@ -119,6 +133,24 @@ def _cmd_lora(args: argparse.Namespace) -> int:
             alpha=args.alpha,
             epochs=args.epochs,
             lr=args.lr,
+            load_in_4bit=args.load_in_4bit,
+            dry_run=args.dry_run,
+        )
+        print(json.dumps(res, indent=2))
+        return 0
+    if args.lora_cmd == "nightly":
+        res = run_nightly_lora_cycle(
+            base_model=args.base_model,
+            dataset_jsonl=args.dataset or paths.lora_dataset,
+            lora_root=args.lora_dir or paths.lora_dir,
+            upstream_url=args.upstream or None,
+            adapter_name=args.name,
+            gate=LoRAGateConfig(min_dataset_pairs=args.min_pairs),
+            rank=args.rank,
+            alpha=args.alpha,
+            epochs=args.epochs,
+            lr=args.lr,
+            load_in_4bit=args.load_in_4bit,
             dry_run=args.dry_run,
         )
         print(json.dumps(res, indent=2))
@@ -172,6 +204,8 @@ def build_parser() -> argparse.ArgumentParser:
     sp_sleep.add_argument("--device", default="auto")
     sp_sleep.add_argument("--no-memory-distill", action="store_true")
     sp_sleep.add_argument("--no-lora-dataset", action="store_true")
+    sp_sleep.add_argument("--lora-base-model", default="")
+    sp_sleep.add_argument("--lora-auto-train", action="store_true")
     sp_sleep.add_argument("--dry-run", action="store_true")
     sp_sleep.set_defaults(func=_cmd_sleep)
 
@@ -187,13 +221,19 @@ def build_parser() -> argparse.ArgumentParser:
     sp_lora.add_argument("--state-dir", default="state")
     lora_sub = sp_lora.add_subparsers(dest="lora_cmd", required=True)
 
-    sp_lb = lora_sub.add_parser("build-dataset", help="Compile verified SFT JSONL from dreams + feedback.")
+    sp_lp = lora_sub.add_parser("probe", help="Preflight check whether a base model is directly LoRA-trainable.")
+    sp_lp.add_argument("--base-model", required=True)
+
+    sp_lb = lora_sub.add_parser("build-dataset", help="Compile verified SFT JSONL with SkillDuet & ReSAIL replay.")
     sp_lb.add_argument("--dreams-jsonl", default=None)
     sp_lb.add_argument("--feedback-jsonl", default=None)
+    sp_lb.add_argument("--anchor-jsonl", default=None)
     sp_lb.add_argument("--out", default=None)
     sp_lb.add_argument("--min-score", type=float, default=0.90)
+    sp_lb.add_argument("--anchor-ratio", type=float, default=0.25)
+    sp_lb.add_argument("--no-context-distill", action="store_true")
 
-    sp_lt = lora_sub.add_parser("train", help="Train a LoRA adapter on the verified dataset.")
+    sp_lt = lora_sub.add_parser("train", help="Train an assistant-masked LoRA adapter on the verified dataset.")
     sp_lt.add_argument("--base-model", required=True)
     sp_lt.add_argument("--dataset", default=None)
     sp_lt.add_argument("--output-dir", required=True)
@@ -201,7 +241,22 @@ def build_parser() -> argparse.ArgumentParser:
     sp_lt.add_argument("--alpha", type=int, default=32)
     sp_lt.add_argument("--epochs", type=int, default=2)
     sp_lt.add_argument("--lr", type=float, default=1e-4)
+    sp_lt.add_argument("--load-in-4bit", action="store_true")
     sp_lt.add_argument("--dry-run", action="store_true")
+
+    sp_ln = lora_sub.add_parser("nightly", help="Run the gated nightly Loop-3 LoRA preflight + training cycle.")
+    sp_ln.add_argument("--base-model", required=True)
+    sp_ln.add_argument("--dataset", default=None)
+    sp_ln.add_argument("--lora-dir", default=None)
+    sp_ln.add_argument("--upstream", default="")
+    sp_ln.add_argument("--name", default="daydream-nightly")
+    sp_ln.add_argument("--min-pairs", type=int, default=128)
+    sp_ln.add_argument("--rank", type=int, default=16)
+    sp_ln.add_argument("--alpha", type=int, default=32)
+    sp_ln.add_argument("--epochs", type=int, default=2)
+    sp_ln.add_argument("--lr", type=float, default=1e-4)
+    sp_ln.add_argument("--load-in-4bit", action="store_true")
+    sp_ln.add_argument("--dry-run", action="store_true")
 
     sp_ll = lora_sub.add_parser("load", help="Hot-load a promoted LoRA adapter into vLLM.")
     sp_ll.add_argument("--upstream", default="http://localhost:8000/v1")

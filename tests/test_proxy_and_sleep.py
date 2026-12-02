@@ -98,4 +98,5 @@ def test_proxy_health_memory_feedback_and_sleep_dry_run(tmp_path: Path) -> None:
     assert report["lora_dataset"]["n_pairs"] == 1
     assert paths.lora_dataset is not None and paths.lora_dataset.exists()
     rows = [json.loads(ln) for ln in paths.lora_dataset.read_text().splitlines() if ln.strip()]
-    assert rows[0]["source"] == "external_verifier"
+    assert rows[0]["source"] == "skill_context_distill"
+    assert rows[0]["context_distilled"] is True

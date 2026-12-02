@@ -191,7 +191,7 @@ def create_app(
             if http_client is not None:
                 await http_client.aclose()
 
-    app = FastAPI(title="Daydream RSI Proxy", version="0.1.0", lifespan=lifespan)
+    app = FastAPI(title="Daydream RSI Proxy", version="0.2.0", lifespan=lifespan)
 
     @app.get("/health")
     @app.get("/daydream/health")
@@ -222,16 +222,20 @@ def create_app(
         skills = state.memory.all_skills(active_only=True)
         return {
             "count": len(skills),
+            "internalization_candidates": len(state.memory.internalization_candidates()),
             "skills": [
                 {
                     "skill_id": s.skill_id,
                     "title": s.title,
                     "trigger": s.trigger,
+                    "anti_trigger": s.anti_trigger,
                     "rule": s.rule,
                     "tags": s.tags,
+                    "revision": s.revision,
                     "confidence": round(s.effective_confidence(), 4),
                     "verified_wins": s.verified_wins,
                     "verified_losses": s.verified_losses,
+                    "internalized_in_lora": s.internalized_in_lora,
                 }
                 for s in skills
             ],

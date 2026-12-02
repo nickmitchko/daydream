@@ -20,19 +20,18 @@
 
 ## Loop 2: Verified Skill Memory (`daydream.memory`)
 
-- **Distillation**: During `daydream sleep`, contrastive dreams where a higher-scoring arm beat a lower-scoring arm by `>= min_score_gap` are distilled into structured JSON rules (`title`, `trigger`, `rule`, `tags`).
-- **Admission guards**: Length bounds, strict JSON parsing, prompt-injection phrase filtering, and Jaccard deduplication (`>= 0.72` merges into the existing entry rather than duplicating).
-- **Retrieval**: Length-normalized BM25 weighted by each skill's Wilson-smoothed verified win rate. Top-k hits above `memory_min_score` are appended as a compact system note.
-- **Self-pruning**: External outcomes posted to `POST /daydream/feedback` update `verified_wins` / `verified_losses`; skills with repeated failures (`losses >= 3` and effective confidence `< 0.45`) deactivate automatically.
+- **Distillation + Deviation Mining**: During `daydream sleep`, contrastive dreams (score gap `>= min_score_gap`) and live tool-error → recovery turns (`extract_deviation_episodes`) are distilled into structured JSON rules with explicit `anti_trigger` boundary clauses (`title`, `trigger`, `anti_trigger`, `rule`, `tags`).
+- **Falsification-Gated Admission**: Candidate rules must pass length bounds, injection/path-overfitting filters, and `falsification_check()` (rejects generic/over-broad triggers that falsely fire on easy `nothink` replay dreams) before upserting with Jaccard deduplication (`>= 0.72`).
+- **Retrieval (BM25 + UCB1 + Hebbian Co-activation)**: Length-normalized BM25 combined with Bayesian confidence + bounded UCB1 exploration bonus (`ucb_bonus`), suppressed when `anti_trigger` terms match, de-prioritized once internalized in LoRA weights, and boosted by Hebbian co-activation counts from joint verified wins.
+- **Trace-Conditioned Revision & Automatic Rollback**: Struggling skills are revised during sleep with prior-version snapshots stored in `history`. If a newly revised skill fails twice before winning, `record_outcome()` automatically rolls it back; un-revised failing skills deactivate once `losses >= 3` and confidence `< 0.45`.
 
 ## Loop 3: Verifier-Gated LoRA (`daydream.lora`)
 
-- **Dataset curation (`build_verified_sft_dataset`)**: Extracts deduplicated chat-SFT examples exclusively from:
-  1. Counterfactual dreams with `score >= 0.90`, and
-  2. External verifier records (`verified=True`, `score >= 0.90`) from `/daydream/feedback`.
-  Low type-token-ratio repetition-collapsed outputs (`TTR <= 0.15` on long completions) are rejected automatically.
-- **Promotion gate (`check_lora_promotion_gate`)**: Requires minimum verified pair count (`>= 128`), minimum target accuracy gain (`+2.0%`), and held-out regression ceiling (`<= 0.5%`).
-- **vLLM hot-swap (`VLLMLoRAManager`)**: Wraps `/v1/load_lora_adapter` and `/v1/unload_lora_adapter` for zero-downtime adapter activation when vLLM is launched with `--enable-lora` and `VLLM_ALLOW_RUNTIME_LORA_UPDATING=True`.
+- **Dataset curation (`build_verified_sft_dataset`)**: Extracts deduplicated chat-SFT examples exclusively from counterfactual dreams (`score >= 0.90`) and external verifier records (`verified=True`, `score >= 0.90`), rejecting low-TTR collapse (`TTR <= 0.15`).
+  - **SkillDuet Context Distillation**: Automatically strips `[Daydream Verified Memory ...]` blocks from training prompts while retaining skill-guided verified assistant responses as targets, baking proven Loop-2 skills into weights with zero runtime prompt-token overhead.
+  - **ReSAIL Anchor Replay Buffer**: Mixes immutable verified anchor examples (`anchor_replay.jsonl`, default `anchor_ratio=0.25`) to prevent iterative self-distillation collapse.
+- **Trainability Preflight & Assistant-Masked Trainer (`probe_model_lora_trainability`, `train_lora_adapter`)**: Preflights HF `AutoConfig` / PEFT / ModelOpt quantization compatibility before training (cleanly skipping inference-only NVFP4/MXFP8 checkpoints), masks prompt tokens with `-100` so gradients only train assistant tokens, and supports 4-bit QLoRA + gradient checkpointing.
+- **Promotion gate (`check_lora_promotion_gate`) & vLLM hot-swap (`VLLMLoRAManager`)**: Requires `>= 128` verified pairs, `+2.0%` target gain, and `<= 0.5%` held-out regression before hot-loading via `/v1/load_lora_adapter`.
 
 ## State Directory Layout
 

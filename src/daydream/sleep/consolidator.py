@@ -22,6 +22,7 @@ from pathlib import Path
 from typing import Any
 
 from ..config import DaydreamPaths, resolve_device
+from ..lora.adapter import run_nightly_lora_cycle
 from ..lora.dataset import build_verified_sft_dataset
 from ..memory.distiller import distill_skills_from_dreams
 from ..memory.store import SkillStore
@@ -57,6 +58,10 @@ class SleepConfig:
     max_memory_rules: int = 8
     compile_lora_dataset: bool = True
     lora_min_score: float = 0.90
+    lora_anchor_ratio: float = 0.25
+    lora_context_distill_skills: bool = True
+    lora_base_model: str | None = None
+    lora_auto_train: bool = False
     dry_run: bool = False
 
 
@@ -296,6 +301,7 @@ class SleepConsolidator:
             all_dreams = self._load_jsonl(self.cfg.base_oracle_jsonl) + all_dreams
 
         memory_report: dict[str, Any] = {"status": "disabled"}
+        store: SkillStore | None = None
         if self.cfg.distill_memory and self.paths.memory_store is not None:
             store = SkillStore(self.paths.memory_store)
             if self.cfg.dry_run:
@@ -303,14 +309,20 @@ class SleepConsolidator:
                     "status": "dry_run",
                     "existing_skills": len(store),
                     "available_dreams": len(all_dreams),
+                    "internalization_candidates": len(store.internalization_candidates()),
                 }
             else:
+                traj_rows = self._load_jsonl(self.paths.traj_log)
+                fb_rows = self._load_jsonl(self.paths.feedback_jsonl)
                 memory_report = distill_skills_from_dreams(
                     all_dreams,
                     store=store,
                     client=self.client,
                     max_rules=self.cfg.max_memory_rules,
+                    traj_rows=traj_rows,
+                    feedback_rows=fb_rows,
                 )
+                memory_report["internalization_candidates"] = len(store.internalization_candidates())
 
         lora_report: dict[str, Any] = {"status": "disabled"}
         if self.cfg.compile_lora_dataset and self.paths.lora_dataset is not None:
@@ -318,7 +330,25 @@ class SleepConsolidator:
                 dream_jsonl=self.paths.dreams_jsonl,
                 out_jsonl=self.paths.lora_dataset,
                 feedback_jsonl=self.paths.feedback_jsonl,
+                anchor_jsonl=self.paths.lora_anchor,
                 min_score=self.cfg.lora_min_score,
+                anchor_ratio=self.cfg.lora_anchor_ratio,
+                context_distill_skills=self.cfg.lora_context_distill_skills,
+            )
+
+        lora_train_report: dict[str, Any] = {"status": "disabled"}
+        if (
+            self.cfg.lora_auto_train
+            and self.cfg.lora_base_model
+            and self.paths.lora_dataset is not None
+            and self.paths.lora_dir is not None
+        ):
+            lora_train_report = run_nightly_lora_cycle(
+                base_model=self.cfg.lora_base_model,
+                dataset_jsonl=self.paths.lora_dataset,
+                lora_root=self.paths.lora_dir,
+                upstream_url=self.cfg.upstream_url,
+                dry_run=self.cfg.dry_run,
             )
 
         report = {
@@ -333,6 +363,7 @@ class SleepConsolidator:
             "steering": steering_report,
             "memory": memory_report,
             "lora_dataset": lora_report,
+            "lora_training": lora_train_report,
         }
 
         report_path = self.paths.state_dir / "sleep_last_report.json"
