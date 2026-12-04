@@ -107,3 +107,18 @@ def test_proxy_health_memory_feedback_and_sleep_dry_run(tmp_path: Path) -> None:
     rows = [json.loads(ln) for ln in paths.lora_dataset.read_text().splitlines() if ln.strip()]
     assert rows[0]["source"] == "skill_context_distill"
     assert rows[0]["context_distilled"] is True
+
+
+def test_self_contained_demo(tmp_path: Path) -> None:
+    from daydream.demo import run_demo
+
+    summary = run_demo(state_dir=tmp_path / "demo", device="cpu", as_json=False)
+    assert summary["health_initial"]["policy_loaded"] is True
+    assert summary["turn_1_simple"]["skills_injected"] == []
+    assert summary["turn_2_skill_matched"]["upstream_saw_memory_block"] is True
+    assert summary["stats"]["memory_hits"] == 1
+    assert summary["feedback"]["skills_updated"] == 1
+    assert summary["sleep_consolidation"]["lora_sft_pairs"] == 1
+    assert summary["sleep_consolidation"]["context_distilled"] is True
+    assert summary["sleep_consolidation"]["skill_block_stripped_from_sft"] is True
+

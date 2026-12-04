@@ -1,8 +1,14 @@
 # Daydream
 
-**Daydream** (`daydream-rsi`) is a model-agnostic, three-timescale **Recursive Self-Improvement (RSI)** sidecar stack for self-hosted LLMs (vLLM, SGLang, or any OpenAI/Anthropic-compatible inference server).
+[![PyPI version](https://img.shields.io/pypi/v/daydream-rsi.svg)](https://pypi.org/project/daydream-rsi/)
+[![Python 3.11+](https://img.shields.io/pypi/pyversions/daydream-rsi.svg)](https://pypi.org/project/daydream-rsi/)
+[![License](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
+
+**Daydream** (`daydream-rsi`) is a model-agnostic, three-timescale **sleep-time compute & Recursive Self-Improvement (RSI)** sidecar proxy for self-hosted LLMs (vLLM, SGLang, llama.cpp, or any OpenAI/Anthropic-compatible inference server).
 
 Instead of training fragile weight updates on unverified self-outputs, Daydream separates adaptation across **three timescales**, each protected by strict verification gates:
+
+![Daydream demo](docs/demo.gif)
 
 ```text
                        ┌─────────────────────────────────────────────┐
@@ -22,6 +28,21 @@ Instead of training fragile weight updates on unverified self-outputs, Daydream 
                        └─────────────────────────────────────────────┘
 ```
 
+## Set Up With Your Agent
+
+Paste this into **Claude Code** (or any coding agent) to wire Daydream in front of your existing model server automatically:
+
+> Install `daydream-rsi` (`pip install daydream-rsi`), inspect how my local LLM server is currently run (vLLM / SGLang / llama.cpp / Docker / systemd / k8s), add `daydream serve` as a sidecar proxy in front of it on port 8105 without breaking existing clients, verify `/health` returns 200, and schedule `daydream sleep` to run nightly against the same `--state-dir`.
+
+## Try It in 30 Seconds (No GPU Required)
+
+```bash
+pip install daydream-rsi
+daydream demo
+```
+
+`daydream demo` spins up an in-process mock upstream server and live proxy to walk through all three loops — neural effort steering, BM25 verified skill injection, `/daydream/feedback` coverage attribution, and SkillDuet context-distilled LoRA dataset export — right on your CPU.
+
 ## The Three-Timescale Architecture
 
 | Timescale | Loop | Mechanism | Guardrail |
@@ -33,7 +54,7 @@ Instead of training fragile weight updates on unverified self-outputs, Daydream 
 ## Quick Start
 
 ```bash
-pip install -e ".[dev]"
+pip install daydream-rsi
 
 # 1. Start the Daydream proxy in front of your vLLM / SGLang server
 daydream serve \
@@ -76,6 +97,7 @@ daydream sleep \
 ## Development
 
 ```bash
+pip install -e ".[dev]"
 pytest -v
 ruff check src tests
 ```

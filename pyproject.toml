@@ -49,6 +49,11 @@ lora = [
   "accelerate>=1.2.0",
 ]
 
+[project.urls]
+Homepage = "https://github.com/nickmitchko/daydream"
+Repository = "https://github.com/nickmitchko/daydream"
+Issues = "https://github.com/nickmitchko/daydream/issues"
+
 [project.scripts]
 daydream = "daydream.cli:main"
 

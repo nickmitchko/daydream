@@ -10,6 +10,7 @@ from typing import Any
 import uvicorn
 
 from .config import DaydreamPaths, RuntimeConfig, resolve_device
+from .demo import run_demo
 from .lora.adapter import (
     LoRAGateConfig,
     VLLMLoRAManager,
@@ -104,6 +105,15 @@ def _cmd_memory(args: argparse.Namespace) -> int:
                 indent=2,
             )
         )
+    return 0
+
+
+def _cmd_demo(args: argparse.Namespace) -> int:
+    run_demo(
+        state_dir=Path(args.state_dir) if args.state_dir else None,
+        device=args.device,
+        as_json=args.json,
+    )
     return 0
 
 
@@ -268,6 +278,15 @@ def build_parser() -> argparse.ArgumentParser:
     sp_lu.add_argument("--name", required=True)
 
     sp_lora.set_defaults(func=_cmd_lora)
+
+    sp_demo = sub.add_parser(
+        "demo",
+        help="Run a self-contained zero-GPU end-to-end walkthrough (mock upstream + proxy + sleep).",
+    )
+    sp_demo.add_argument("--state-dir", default=None, help="Optional directory to persist demo state.")
+    sp_demo.add_argument("--device", default="auto")
+    sp_demo.add_argument("--json", action="store_true", help="Emit machine-readable JSON summary.")
+    sp_demo.set_defaults(func=_cmd_demo)
     return p
 
 
